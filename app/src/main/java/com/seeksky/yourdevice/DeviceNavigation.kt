@@ -1,6 +1,11 @@
 package com.seeksky.yourdevice
 
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
@@ -124,7 +129,7 @@ internal fun DeviceNavigation(viewModel: AppsViewModel, onOpenShizuku: () -> Uni
             when (pages[index]) {
                 DevicePage.APPS -> AppsScreen(viewModel, active = index == pager.settledPage, onOpenShizuku)
                 DevicePage.GESTURES -> GestureScriptsScreen(viewModel, onOpenShizuku)
-                DevicePage.SHORTCUTS -> SectionPage(DevicePage.SHORTCUTS) { Text("功能待实现") }
+                DevicePage.SHORTCUTS -> SettingsShortcutsPage()
                 DevicePage.RESERVED -> SectionPage(DevicePage.RESERVED) { Text("此页预留给后续功能。") }
                 DevicePage.ABOUT -> SectionPage(DevicePage.ABOUT) {
                     Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -140,21 +145,7 @@ internal fun DeviceNavigation(viewModel: AppsViewModel, onOpenShizuku: () -> Uni
                             }
                         }
                     }
-                    Surface(
-                        onClick = { editingOrder = true },
-                        shape = MaterialTheme.shapes.large,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Symbol(Graphic.REORDER)
-                            Text("导航排序", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                            Symbol(Graphic.CHEVRON)
-                        }
-                    }
+                    SectionAction("导航排序", Graphic.REORDER) { editingOrder = true }
                 }
             }
         }
@@ -167,6 +158,77 @@ internal fun DeviceNavigation(viewModel: AppsViewModel, onOpenShizuku: () -> Uni
             pager.requestScrollToPage(order.indexOf(selectedPage))
             preferences.edit { putString("order", order.joinToString(",") { it.name }) }
             editingOrder = false
+        }
+    }
+}
+
+@Composable
+private fun SettingsShortcutsPage() {
+    val context = LocalContext.current
+    SectionPage(DevicePage.SHORTCUTS) {
+        SectionAction("开发者选项", Graphic.DEVELOPER) {
+            if (!context.tryOpenSettings(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))) {
+                Toast.makeText(context, "无法打开开发者选项", Toast.LENGTH_SHORT).show()
+            }
+        }
+        SectionAction("个人热点", Graphic.HOTSPOT) { context.openHotspotSettings() }
+    }
+}
+
+private fun Context.openHotspotSettings() {
+    val settingsPackage = "com.android.settings"
+    val isHonor = Build.MANUFACTURER.equals("HONOR", ignoreCase = true)
+    val deviceHotspot = if (isHonor) {
+        Intent("com.hihonor.intent.action.WIFI_TETHER_SETTINGS").setPackage(settingsPackage)
+    } else {
+        Intent(Intent.ACTION_MAIN).setClassName(settingsPackage, "com.android.settings.Settings\$WifiTetherSettingsActivity")
+    }
+    val wifiApSettings = Intent("android.settings.WIFI_AP_SETTINGS").setPackage(settingsPackage)
+    if (tryOpenSettings(deviceHotspot, wifiApSettings)) return
+
+    // On Honor, the mobile network page contains the Personal Hotspot entry.
+    val networkSettings = if (isHonor) {
+        Intent(Settings.ACTION_NETWORK_OPERATOR_SETTINGS).setPackage(settingsPackage)
+    } else {
+        Intent(Intent.ACTION_MAIN).setClassName(settingsPackage, "com.android.settings.Settings\$TetherSettingsActivity")
+    }
+    val message = if (tryOpenSettings(networkSettings, Intent(Settings.ACTION_WIRELESS_SETTINGS))) {
+        "请在系统设置中选择个人热点"
+    } else {
+        "无法打开个人热点设置"
+    }
+    Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+}
+
+private fun Context.tryOpenSettings(vararg intents: Intent): Boolean {
+    for (intent in intents) {
+        try {
+            startActivity(intent)
+            return true
+        } catch (_: ActivityNotFoundException) {
+            // The ROM may omit this settings entry.
+        } catch (_: SecurityException) {
+            // Some ROMs restrict this entry to system apps.
+        }
+    }
+    return false
+}
+
+@Composable
+private fun SectionAction(title: String, icon: Graphic, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Symbol(icon)
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Symbol(Graphic.CHEVRON)
         }
     }
 }

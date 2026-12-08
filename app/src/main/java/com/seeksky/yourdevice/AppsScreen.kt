@@ -552,6 +552,7 @@ private fun ConfirmAction(action: PackageAction, app: DeviceApp, space: DeviceSp
 internal enum class Graphic {
     SEARCH, CLOSE, CHEVRON, REFRESH, CHECK, LINK, ARROW_UP,
     APPS, GESTURE, SHORTCUTS, RESERVED, INFO, REORDER,
+    DEVELOPER, HOTSPOT,
 }
 
 @Composable
@@ -629,6 +630,20 @@ internal fun Symbol(graphic: Graphic, label: String? = null, color: Color = Mate
                 Graphic.REORDER -> {
                     segment(5f, 9f, 19f, 9f)
                     segment(5f, 15f, 19f, 15f)
+                }
+                Graphic.DEVELOPER -> {
+                    segment(7f, 8f, 3f, 12f)
+                    segment(3f, 12f, 7f, 16f)
+                    segment(14f, 5f, 10f, 19f)
+                    segment(17f, 8f, 21f, 12f)
+                    segment(21f, 12f, 17f, 16f)
+                }
+                Graphic.HOTSPOT -> {
+                    val stroke = Stroke(2f, cap = StrokeCap.Round)
+                    drawArc(color, 220f, 100f, false, Offset(0f, 7f), Size(24f, 24f), style = stroke)
+                    drawArc(color, 220f, 100f, false, Offset(4f, 11f), Size(16f, 16f), style = stroke)
+                    drawArc(color, 220f, 100f, false, Offset(8f, 15f), Size(8f, 8f), style = stroke)
+                    drawCircle(color, 1.25f, Offset(12f, 19f))
                 }
             }
         }
