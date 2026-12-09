@@ -9,6 +9,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import com.seeksky.yourdevice.usage.syncUsageHistory
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private lateinit var viewModel: AppsViewModel
@@ -27,6 +30,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.checkConnection()
+        lifecycleScope.launch { syncUsageHistory(applicationContext) }
     }
 
     private fun openShizuku() {

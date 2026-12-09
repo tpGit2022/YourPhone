@@ -402,7 +402,7 @@ private fun ApplicationRow(app: DeviceApp, index: Int, lastIndex: Int, enabled: 
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            PackageIcon(app)
+            PackageIcon(app.packageName, app.label)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(app.label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
                 if (app.packageName != app.label) {
@@ -431,11 +431,11 @@ private fun StatusLabel(text: String) {
 }
 
 @Composable
-private fun PackageIcon(app: DeviceApp) {
+internal fun PackageIcon(packageName: String, label: String) {
     val manager = LocalContext.current.applicationContext.packageManager
-    val icon by produceState<ImageBitmap?>(null, app.packageName) {
+    val icon by produceState<ImageBitmap?>(null, packageName) {
         value = withContext(Dispatchers.IO) {
-            runCatching { manager.getApplicationIcon(app.packageName).toBitmap(96, 96).asImageBitmap() }.getOrNull()
+            runCatching { manager.getApplicationIcon(packageName).toBitmap(96, 96).asImageBitmap() }.getOrNull()
         }
     }
     Box(
@@ -446,7 +446,7 @@ private fun PackageIcon(app: DeviceApp) {
         if (bitmap != null) {
             Image(bitmap, contentDescription = null, modifier = Modifier.size(34.dp))
         } else {
-            val initial = app.label.substringAfterLast('.', app.label).take(1).uppercase()
+            val initial = label.substringAfterLast('.').take(1).uppercase()
             Text(initial, color = MaterialTheme.colorScheme.onSecondaryContainer, style = MaterialTheme.typography.titleMedium)
         }
     }
@@ -485,7 +485,7 @@ private fun AppDetails(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-                PackageIcon(app)
+                PackageIcon(app.packageName, app.label)
                 Column(Modifier.weight(1f)) {
                     Text(app.label, style = MaterialTheme.typography.headlineSmall)
                     Text(app.packageName, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
@@ -551,8 +551,8 @@ private fun ConfirmAction(action: PackageAction, app: DeviceApp, space: DeviceSp
 
 internal enum class Graphic {
     SEARCH, CLOSE, CHEVRON, REFRESH, CHECK, LINK, ARROW_UP,
-    APPS, GESTURE, SHORTCUTS, RESERVED, INFO, REORDER,
-    DEVELOPER, HOTSPOT,
+    APPS, GESTURE, SHORTCUTS, USAGE, INFO, REORDER,
+    DEVELOPER, WIFI, BACK,
 }
 
 @Composable
@@ -575,6 +575,11 @@ internal fun Symbol(graphic: Graphic, label: String? = null, color: Color = Mate
                 Graphic.CHEVRON -> {
                     segment(10f, 7f, 15f, 12f)
                     segment(15f, 12f, 10f, 17f)
+                }
+                Graphic.BACK -> {
+                    segment(5f, 12f, 19f, 12f)
+                    segment(5f, 12f, 11f, 6f)
+                    segment(5f, 12f, 11f, 18f)
                 }
                 Graphic.REFRESH -> {
                     drawArc(color, -38f, 310f, false, Offset(5f, 5f), Size(14f, 14f), style = Stroke(2f, cap = StrokeCap.Round))
@@ -618,9 +623,11 @@ internal fun Symbol(graphic: Graphic, label: String? = null, color: Color = Mate
                     segment(19f, 11f, 13f, 11f)
                     segment(13f, 11f, 13f, 3f)
                 }
-                Graphic.RESERVED -> {
-                    drawRoundRect(color, Offset(4f, 4f), Size(16f, 16f), CornerRadius(4f), style = Stroke(1.8f))
-                    segment(8f, 12f, 16f, 12f)
+                Graphic.USAGE -> {
+                    segment(4f, 20f, 20f, 20f)
+                    segment(7f, 16f, 7f, 11f)
+                    segment(12f, 16f, 12f, 6f)
+                    segment(17f, 16f, 17f, 9f)
                 }
                 Graphic.INFO -> {
                     drawCircle(color, 8.5f, Offset(12f, 12f), style = Stroke(1.8f))
@@ -638,7 +645,7 @@ internal fun Symbol(graphic: Graphic, label: String? = null, color: Color = Mate
                     segment(17f, 8f, 21f, 12f)
                     segment(21f, 12f, 17f, 16f)
                 }
-                Graphic.HOTSPOT -> {
+                Graphic.WIFI -> {
                     val stroke = Stroke(2f, cap = StrokeCap.Round)
                     drawArc(color, 220f, 100f, false, Offset(0f, 7f), Size(24f, 24f), style = stroke)
                     drawArc(color, 220f, 100f, false, Offset(4f, 11f), Size(16f, 16f), style = stroke)

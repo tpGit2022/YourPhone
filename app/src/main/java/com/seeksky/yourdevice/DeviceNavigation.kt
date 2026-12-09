@@ -1,8 +1,10 @@
 package com.seeksky.yourdevice
 
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
@@ -42,9 +44,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,8 +65,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.seeksky.yourdevice.gestures.GestureScriptsScreen
+import com.seeksky.yourdevice.usage.UsageStatsScreen
+import com.seeksky.yourdevice.wifi.SavedWifiDialog
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -70,7 +78,7 @@ private enum class DevicePage(val title: String, val icon: Graphic) {
     APPS("应用管理", Graphic.APPS),
     GESTURES("模拟点击", Graphic.GESTURE),
     SHORTCUTS("快捷入口", Graphic.SHORTCUTS),
-    RESERVED("预留", Graphic.RESERVED),
+    RESERVED("使用统计", Graphic.USAGE), // Keep the stored navigation ID from the placeholder page.
     ABOUT("关于", Graphic.INFO),
 }
 
@@ -85,11 +93,19 @@ internal fun DeviceNavigation(viewModel: AppsViewModel, onOpenShizuku: () -> Uni
         mutableStateOf((storedPages + DevicePage.entries).distinct())
     }
     val pager = rememberPagerState(initialPage = pages.indexOf(DevicePage.APPS)) { pages.size }
+    val pageState = rememberSaveableStateHolder()
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     var editingOrder by rememberSaveable { mutableStateOf(false) }
+    var showingDeviceInfo by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(pager.settledPage) { focus.clearFocus() }
+
+    if (showingDeviceInfo) {
+        val state by viewModel.state.collectAsStateWithLifecycle()
+        DeviceInfoScreen(state.connection == ConnectionState.READY) { showingDeviceInfo = false }
+        return
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -119,33 +135,36 @@ internal fun DeviceNavigation(viewModel: AppsViewModel, onOpenShizuku: () -> Uni
             }
         },
     ) { insets ->
-        HorizontalPager(
-            state = pager,
-            modifier = Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets),
-            key = { pages[it].name },
-            userScrollEnabled = !editingOrder,
-            verticalAlignment = Alignment.Top,
-        ) { index ->
-            when (pages[index]) {
-                DevicePage.APPS -> AppsScreen(viewModel, active = index == pager.settledPage, onOpenShizuku)
-                DevicePage.GESTURES -> GestureScriptsScreen(viewModel, onOpenShizuku)
-                DevicePage.SHORTCUTS -> SettingsShortcutsPage()
-                DevicePage.RESERVED -> SectionPage(DevicePage.RESERVED) { Text("此页预留给后续功能。") }
-                DevicePage.ABOUT -> SectionPage(DevicePage.ABOUT) {
-                    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Image(painterResource(R.drawable.ic_launcher), contentDescription = null, Modifier.size(40.dp))
-                            Column {
-                                Text("YourDevice", style = MaterialTheme.typography.titleLarge)
-                                versionName?.let { Text("版本 $it", style = MaterialTheme.typography.bodyMedium) }
+        pageState.SaveableStateProvider("pages") {
+            HorizontalPager(
+                state = pager,
+                modifier = Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets),
+                key = { pages[it].name },
+                userScrollEnabled = !editingOrder,
+                verticalAlignment = Alignment.Top,
+            ) { index ->
+                when (pages[index]) {
+                    DevicePage.APPS -> AppsScreen(viewModel, active = index == pager.settledPage, onOpenShizuku)
+                    DevicePage.GESTURES -> GestureScriptsScreen(viewModel, onOpenShizuku)
+                    DevicePage.SHORTCUTS -> SettingsShortcutsPage(viewModel, onOpenShizuku)
+                    DevicePage.RESERVED -> UsageStatsScreen(active = index == pager.settledPage)
+                    DevicePage.ABOUT -> SectionPage(DevicePage.ABOUT) {
+                        Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Image(painterResource(R.drawable.ic_launcher), contentDescription = null, Modifier.size(40.dp))
+                                Column {
+                                    Text("YourDevice", style = MaterialTheme.typography.titleLarge)
+                                    versionName?.let { Text("版本 $it", style = MaterialTheme.typography.bodyMedium) }
+                                }
                             }
                         }
+                        SectionAction("关于本机", Graphic.INFO) { showingDeviceInfo = true }
+                        SectionAction("导航排序", Graphic.REORDER) { editingOrder = true }
                     }
-                    SectionAction("导航排序", Graphic.REORDER) { editingOrder = true }
                 }
             }
         }
@@ -163,17 +182,61 @@ internal fun DeviceNavigation(viewModel: AppsViewModel, onOpenShizuku: () -> Uni
 }
 
 @Composable
-private fun SettingsShortcutsPage() {
+private fun SettingsShortcutsPage(viewModel: AppsViewModel, onOpenShizuku: () -> Unit) {
     val context = LocalContext.current
+    var showingSavedWifi by rememberSaveable { mutableStateOf(false) }
     SectionPage(DevicePage.SHORTCUTS) {
         SectionAction("开发者选项", Graphic.DEVELOPER) {
             if (!context.tryOpenSettings(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))) {
                 Toast.makeText(context, "无法打开开发者选项", Toast.LENGTH_SHORT).show()
             }
         }
-        SectionAction("个人热点", Graphic.HOTSPOT) { context.openHotspotSettings() }
+        SectionAction("个人热点", Graphic.WIFI) { context.openHotspotSettings() }
+        UsbTetheringShortcut()
+        SectionAction("Wi-Fi 密码查看", Graphic.WIFI) { showingSavedWifi = true }
+    }
+    if (showingSavedWifi) {
+        val state by viewModel.state.collectAsStateWithLifecycle()
+        SavedWifiDialog(state.connection, viewModel::requestPermission, onOpenShizuku) { showingSavedWifi = false }
     }
 }
+
+@Composable
+private fun UsbTetheringShortcut() {
+    val context = LocalContext.current
+    val usbState by produceState<Intent?>(null, context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                value = intent
+            }
+        }
+        value = ContextCompat.registerReceiver(
+            context, receiver, IntentFilter("android.hardware.usb.action.USB_STATE"), ContextCompat.RECEIVER_EXPORTED,
+        )
+        awaitDispose { context.unregisterReceiver(receiver) }
+    }
+    val config by produceState<String?>(null, usbState) {
+        value = readUsbConfiguration()
+    }
+
+    SectionAction("USB 共享网络", Graphic.LINK, supportingContent = {
+        val colors = MaterialTheme.colorScheme
+        val typography = MaterialTheme.typography
+        Text(USB_CONFIG_PROPERTY, style = typography.labelMedium, color = colors.onSurfaceVariant)
+        Text(config ?: "未读取到", style = typography.bodyMedium)
+        if (usbState?.getBooleanExtra("connected", false) == false) {
+            Text("连接 USB 数据线后可在系统设置开启", style = typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+    }) {
+        if (!context.tryOpenSettings(tetherSettingsIntent(), Intent(Settings.ACTION_WIRELESS_SETTINGS))) {
+            Toast.makeText(context, "无法打开 USB 共享网络设置", Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
+private fun tetherSettingsIntent() = Intent(Intent.ACTION_MAIN).setClassName(
+    "com.android.settings", "com.android.settings.Settings\$TetherSettingsActivity",
+)
 
 private fun Context.openHotspotSettings() {
     val settingsPackage = "com.android.settings"
@@ -190,7 +253,7 @@ private fun Context.openHotspotSettings() {
     val networkSettings = if (isHonor) {
         Intent(Settings.ACTION_NETWORK_OPERATOR_SETTINGS).setPackage(settingsPackage)
     } else {
-        Intent(Intent.ACTION_MAIN).setClassName(settingsPackage, "com.android.settings.Settings\$TetherSettingsActivity")
+        tetherSettingsIntent()
     }
     val message = if (tryOpenSettings(networkSettings, Intent(Settings.ACTION_WIRELESS_SETTINGS))) {
         "请在系统设置中选择个人热点"
@@ -200,7 +263,7 @@ private fun Context.openHotspotSettings() {
     Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 }
 
-private fun Context.tryOpenSettings(vararg intents: Intent): Boolean {
+internal fun Context.tryOpenSettings(vararg intents: Intent): Boolean {
     for (intent in intents) {
         try {
             startActivity(intent)
@@ -215,7 +278,12 @@ private fun Context.tryOpenSettings(vararg intents: Intent): Boolean {
 }
 
 @Composable
-private fun SectionAction(title: String, icon: Graphic, onClick: () -> Unit) {
+private fun SectionAction(
+    title: String,
+    icon: Graphic,
+    supportingContent: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     Surface(
         onClick = onClick,
         shape = MaterialTheme.shapes.large,
@@ -227,7 +295,10 @@ private fun SectionAction(title: String, icon: Graphic, onClick: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Symbol(icon)
-            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                supportingContent?.invoke()
+            }
             Symbol(Graphic.CHEVRON)
         }
     }
