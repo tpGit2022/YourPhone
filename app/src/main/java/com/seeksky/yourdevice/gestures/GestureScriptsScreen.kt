@@ -166,10 +166,21 @@ internal fun GestureScriptsScreen(viewModel: AppsViewModel, onOpenShizuku: () ->
                         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(session.message, Modifier.weight(1f))
                             TextButton(onClick = {
-                                val action = if (session.playing) GestureOverlayService.STOP else GestureOverlayService.CLOSE
+                                val action = when {
+                                    session.playing -> GestureOverlayService.STOP
+                                    session.recordingId != null -> GestureOverlayService.STOP_RECORDING
+                                    else -> GestureOverlayService.CLOSE
+                                }
                                 context.startService(Intent(context, GestureOverlayService::class.java).setAction(action)
-                                    .putExtra(GestureOverlayService.RUN_ID, session.runId))
-                            }) { Text(if (session.playing) "停止" else "关闭") }
+                                    .putExtra(GestureOverlayService.RUN_ID, session.runId)
+                                    .putExtra(GestureOverlayService.RECORDING_ID, session.recordingId))
+                            }) {
+                                Text(when {
+                                    session.playing -> "停止"
+                                    session.recordingId != null -> "结束录制"
+                                    else -> "关闭"
+                                })
+                            }
                         }
                     }
                 } else {
@@ -187,7 +198,7 @@ internal fun GestureScriptsScreen(viewModel: AppsViewModel, onOpenShizuku: () ->
                 Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
                     Column(Modifier.padding(start = 16.dp, top = 12.dp, end = 10.dp)) {
                         Text(script.displayName, style = MaterialTheme.typography.titleMedium)
-                        Text("${script.steps.size} 个动作 · 执行 ${script.repeatCount} 次", style = MaterialTheme.typography.bodySmall)
+                        Text("${script.steps.size} 个动作 · 执行 ${script.repeatCount} 轮", style = MaterialTheme.typography.bodySmall)
                         Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                             TextButton(enabled = !session.active, onClick = { deleteTarget = script }) { Text("删除") }
                             TextButton(enabled = !session.active, onClick = {
@@ -235,10 +246,16 @@ private fun GestureSettingsDialog(initial: GestureSettings, onDismiss: () -> Uni
     var offsetEnabled by rememberSaveable { mutableStateOf(initial.randomOffset) }
     var offset by rememberSaveable { mutableStateOf(initial.offsetDp.toString()) }
     var swipe by rememberSaveable { mutableStateOf(initial.swipeDuration.toString()) }
-    var interval by rememberSaveable { mutableStateOf(initial.actionInterval.toString()) }
+    var actionCount by rememberSaveable { mutableStateOf(initial.defaultActionRepeatCount.toString()) }
+    var actionWait by rememberSaveable { mutableStateOf(initial.defaultActionWaitBefore.toString()) }
+    var listCount by rememberSaveable { mutableStateOf(initial.defaultListRepeatCount.toString()) }
+    var listWait by rememberSaveable { mutableStateOf(initial.defaultListWaitBefore.toString()) }
     val offsetValue = offset.toIntOrNull()?.takeIf { it in GestureSettings.OFFSET_RANGE }
     val swipeValue = swipe.toIntOrNull()?.takeIf { it in GestureAction.SWIPE.durationRange }
-    val intervalValue = interval.toIntOrNull()?.takeIf { it in GestureSettings.INTERVAL_RANGE }
+    val actionCountValue = actionCount.toIntOrNull()?.takeIf { it in EXECUTION_COUNT_RANGE }
+    val actionWaitValue = actionWait.toIntOrNull()?.takeIf { it in EXECUTION_WAIT_RANGE }
+    val listCountValue = listCount.toIntOrNull()?.takeIf { it in EXECUTION_COUNT_RANGE }
+    val listWaitValue = listWait.toIntOrNull()?.takeIf { it in EXECUTION_WAIT_RANGE }
     val opacityRange = GestureSettings.OPACITY_RANGE
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -260,18 +277,29 @@ private fun GestureSettingsDialog(initial: GestureSettings, onDismiss: () -> Uni
                     NumberSetting("最大偏移（dp）", offset, GestureSettings.OFFSET_RANGE, offsetValue == null) { offset = it }
                 }
                 NumberSetting("默认滑动时长（毫秒）", swipe, GestureAction.SWIPE.durationRange, swipeValue == null) { swipe = it }
-                NumberSetting("动作间隔（毫秒）", interval, GestureSettings.INTERVAL_RANGE, intervalValue == null) { interval = it }
-                Text("脚本里的「等待」会替代该处的默认动作间隔。", style = MaterialTheme.typography.bodySmall)
+                Text("执行默认值用于新建的动作和动作列表。", style = MaterialTheme.typography.bodySmall)
+                NumberSetting("动作默认执行次数", actionCount, EXECUTION_COUNT_RANGE, actionCountValue == null) { actionCount = it }
+                NumberSetting("动作默认执行前等待（ms）", actionWait, EXECUTION_WAIT_RANGE, actionWaitValue == null) { actionWait = it }
+                NumberSetting("列表默认执行次数", listCount, EXECUTION_COUNT_RANGE, listCountValue == null) { listCount = it }
+                NumberSetting("列表默认每轮前等待（ms）", listWait, EXECUTION_WAIT_RANGE, listWaitValue == null) { listWait = it }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
         confirmButton = {
             Button(
-                enabled = (!offsetEnabled || offsetValue != null) && swipeValue != null && intervalValue != null,
+                enabled = (!offsetEnabled || offsetValue != null) && swipeValue != null &&
+                    actionCountValue != null && actionWaitValue != null && listCountValue != null && listWaitValue != null,
                 onClick = {
-                    if (swipeValue != null && intervalValue != null) {
-                        onSave(GestureSettings(opacity, offsetEnabled, offsetValue ?: initial.offsetDp, swipeValue, intervalValue))
-                    }
+                    onSave(initial.copy(
+                        toolbarOpacity = opacity,
+                        randomOffset = offsetEnabled,
+                        offsetDp = offsetValue ?: initial.offsetDp,
+                        swipeDuration = swipeValue ?: return@Button,
+                        defaultActionRepeatCount = actionCountValue ?: return@Button,
+                        defaultActionWaitBefore = actionWaitValue ?: return@Button,
+                        defaultListRepeatCount = listCountValue ?: return@Button,
+                        defaultListWaitBefore = listWaitValue ?: return@Button,
+                    ))
                 },
             ) { Text("保存") }
         },

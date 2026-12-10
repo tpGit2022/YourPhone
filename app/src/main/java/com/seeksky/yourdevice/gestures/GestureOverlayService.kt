@@ -14,8 +14,12 @@ import android.os.IBinder
 import android.provider.Settings
 import android.text.InputType
 import android.view.Display
+import android.view.Gravity
 import android.view.ViewConfiguration
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -30,6 +34,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,11 +43,23 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import rikka.shizuku.Shizuku
 
-internal data class GestureSession(val active: Boolean = false, val runId: String? = null, val message: String = "") {
+internal data class GestureSession(
+    val active: Boolean = false,
+    val runId: String? = null,
+    val message: String = "",
+    val recordingId: String? = null,
+) {
     val playing: Boolean get() = runId != null
 }
 
-private class ActiveGestureRun(context: Context) {
+private class ActiveGestureRecording(context: Context) {
+    val id = UUID.randomUUID().toString()
+    val runner = GesturePlayback(context)
+    var job: Job? = null
+    var stopMessage: String? = null
+}
+
+private class ActiveGestureRun(context: Context, val singleActionIndex: Int?) {
     val id = UUID.randomUUID().toString()
     val runner = GesturePlayback(context)
     val control = GestureRunControl()
@@ -61,12 +78,16 @@ class GestureOverlayService : Service() {
     private var saving = false
     private var showMarks = true
     private var activeRun: ActiveGestureRun? = null
+    private var activeRecording: ActiveGestureRecording? = null
     private var opening = false
     private val settingsChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         windows.setToolbarOpacity(settingsStore.read().toolbarOpacity)
     }
     private val binderDead = Shizuku.OnBinderDeadListener {
-        scope.launch { activeRun?.let { stopPlayback(it.id, "Shizuku 已断开，回放已停止") } }
+        scope.launch {
+            activeRun?.let { stopPlayback(it.id, "Shizuku 已断开，回放已停止") }
+            activeRecording?.let { stopRecording(it.id, "Shizuku 已断开，录制已停止") }
+        }
     }
 
     override fun onCreate() {
@@ -101,7 +122,16 @@ class GestureOverlayService : Service() {
                 scope.launch {
                     try {
                         val id = intent.getStringExtra(SCRIPT_ID)
-                        script = if (id == null) GestureScript(screen = windows.screen()) else withContext(Dispatchers.IO) { store.read(id) }
+                        script = if (id == null) {
+                            val defaults = settingsStore.read()
+                            GestureScript(
+                                screen = windows.screen(),
+                                repeatCount = defaults.defaultListRepeatCount,
+                                waitBefore = defaults.defaultListWaitBefore,
+                            )
+                        } else {
+                            withContext(Dispatchers.IO) { store.read(id) }
+                        }
                         showMarks = !intent.getBooleanExtra(PREVIEW, false)
                         val hint = if (showMarks) "切到目标页面，再添加或摆放动作" else "切到脚本的起始页面，然后点「运行」"
                         renderEditor(hint)
@@ -119,6 +149,7 @@ class GestureOverlayService : Service() {
                 intent.getStringExtra(RUN_ID)?.let { stopPlayback(it) }
                 if (script == null && !opening) stopSelf()
             }
+            STOP_RECORDING -> intent.getStringExtra(RECORDING_ID)?.let { stopRecording(it) }
             CLOSE -> if (script != null) requestClose() else if (!opening) stopSelf()
             else -> stopSelf()
         }
@@ -130,7 +161,10 @@ class GestureOverlayService : Service() {
         val current = script ?: return
         val matches = windows.screen() == current.screen
         val run = activeRun
-        if (run != null) {
+        val recording = activeRecording
+        if (recording != null) {
+            if (!matches) stopRecording(recording.id, "屏幕方向或尺寸已变化，录制已停止")
+        } else if (run != null) {
             if (!matches) stopPlayback(run.id, "屏幕方向或尺寸已变化，回放已停止")
         } else if (matches) {
             renderEditor()
@@ -148,20 +182,21 @@ class GestureOverlayService : Service() {
         windows.closePanel()
         windows.toolbar(listOf(
             "添加动作" to ::addAction,
-            "动作列表" to ::showActions,
+            "录制动作" to ::startRecording,
+            "动作列表" to { showActions() },
             (if (showMarks) "隐藏标记" else "显示标记") to {
                 showMarks = !showMarks
                 renderEditor()
             },
             "保存" to { saveScript() },
-            "运行" to ::runScript,
+            "运行" to { runScript() },
             "关闭" to ::requestClose,
         ))
         if (showMarks && current.screen == windows.screen()) {
             windows.marks(current.steps, onMove = { index, end, point ->
                 val step = script?.steps?.getOrNull(index) ?: return@marks
                 replaceStep(index, if (end) step.copy(end = point) else step.copy(start = point))
-            }, onEdit = ::editAction)
+            }, onEdit = { editAction(it) })
         } else {
             windows.clearMarks()
         }
@@ -178,12 +213,12 @@ class GestureOverlayService : Service() {
             GestureAction.entries.forEach { action ->
                 addView(windows.button(action.title) {
                     val active = checkNotNull(script)
-                    val step = active.screen.newStep(action, active.steps.size)
-                    val initial = if (action == GestureAction.LONG_PRESS) {
-                        val timeout = ViewConfiguration.getLongPressTimeout() + 80
-                        step.copy(duration = maxOf(step.duration, timeout).coerceIn(action.durationRange))
-                    } else step
-                    updateSteps(active.steps + initial)
+                    val defaults = settingsStore.read()
+                    val step = active.screen.newStep(action, active.steps.size).copy(
+                        repeatCount = defaults.defaultActionRepeatCount,
+                        waitBefore = defaults.defaultActionWaitBefore,
+                    )
+                    updateSteps(active.steps + step.withLongPressMinimum())
                     showMarks = true
                     renderEditor()
                 })
@@ -192,109 +227,270 @@ class GestureOverlayService : Service() {
         }
     }
 
-    private fun showActions() {
+    private fun GestureStep.withLongPressMinimum(): GestureStep {
+        if (action != GestureAction.LONG_PRESS) return this
+        val timeout = ViewConfiguration.getLongPressTimeout() + 80
+        return copy(duration = maxOf(duration, timeout).coerceIn(action.durationRange))
+    }
+
+    private fun startRecording() {
         val current = script ?: return
-        windows.showPanel("动作列表") {
-            addView(windows.button("循环设置 · ${current.repeatCount} 次", onClick = ::editLoop))
-            if (current.steps.isEmpty()) addView(windows.label("还没有动作"))
-            current.steps.forEachIndexed { index, step ->
-                val row = windows.row()
-                val details = when {
-                    step.followGlobalSwipeDuration -> " · 跟随全局"
-                    step.duration > 0 -> " · ${step.duration} ms"
-                    else -> ""
+        if (saving || activeRun != null || activeRecording != null) return
+        if (current.screen != windows.screen()) {
+            showMessage("请先恢复到编辑脚本时的屏幕方向和尺寸")
+            return
+        }
+        if (!canShowStopNotification(this)) {
+            showMessage("请在模拟点击页允许通知，以便随时结束录制")
+            return
+        }
+
+        val recording = ActiveGestureRecording(this)
+        activeRecording = recording
+        recording.job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var count = 0
+            var failureMessage: String? = null
+            val captured = Channel<GestureStep>()
+            try {
+                windows.clear()
+                publish("正在连接 Shizuku，准备录制", recordingId = recording.id)
+                recording.runner.connect()
+                while (true) {
+                    check(current.screen == windows.screen()) { "屏幕方向或尺寸已变化，录制已停止" }
+                    windows.showRecording(
+                        count,
+                        onCapture = { captured.trySend(it) },
+                        onUnsupported = { showMessage("请选择单指点击、长按或直线滑动") },
+                        onStop = { stopRecording(recording.id) },
+                    )
+                    publish("正在录制 · 已添加 $count 个动作", recordingId = recording.id)
+                    val step = captured.receive()
+                    windows.hideRecording()
+                    publish("正在转发${step.action.title}…", recordingId = recording.id)
+                    // Give the input dispatcher time to drop the removed overlay window.
+                    delay(80)
+                    check(current.screen == windows.screen()) { "屏幕方向或尺寸已变化，录制已停止" }
+                    recording.runner.perform(step)
+                    val active = checkNotNull(script)
+                    val defaults = settingsStore.read()
+                    updateSteps(active.steps + step.copy(
+                        repeatCount = defaults.defaultActionRepeatCount,
+                        waitBefore = defaults.defaultActionWaitBefore,
+                    ))
+                    showMarks = true
+                    count++
                 }
-                val title = "${index + 1}. ${step.action.title}$details"
-                row.addView(windows.button(title) { editAction(index) }, LinearLayout.LayoutParams(0, -2, 1f))
-                if (index > 0) row.addView(windows.button("上移") { moveStep(index, index - 1) })
-                if (index < current.steps.lastIndex) row.addView(windows.button("下移") { moveStep(index, index + 1) })
-                addView(row)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                failureMessage = failure.message ?: "录制失败"
+            } finally {
+                captured.cancel()
+                windows.hideRecording()
+                withContext(NonCancellable) {
+                    recording.runner.cancel()
+                    recording.runner.close()
+                    if (activeRecording === recording) {
+                        activeRecording = null
+                        if (script != null) {
+                            val result = recording.stopMessage ?: failureMessage ?: "录制结束，已添加 $count 个动作"
+                            renderEditor(result)
+                            if (count > 0 && current.screen == windows.screen()) showActions()
+                            showMessage(result)
+                        }
+                    }
+                }
             }
-            addView(windows.button("完成") { renderEditor() })
         }
     }
 
-    private fun editAction(index: Int) {
-        val step = script?.steps?.getOrNull(index) ?: return
-        val parameter = step.action.parameter
-        windows.showPanel("${index + 1}. ${step.action.title}", focusable = parameter != null) {
-            if (step.action.usesPoint) {
-                val coordinates = "落点 (${step.start.x}, ${step.start.y})" +
-                    if (step.action == GestureAction.SWIPE) " → (${step.end.x}, ${step.end.y})" else ""
-                addView(windows.label(coordinates))
+    private fun stopRecording(id: String, message: String? = null) {
+        val recording = activeRecording ?: return
+        if (recording.id != id || recording.job?.isActive != true) return
+        recording.stopMessage = message
+        windows.hideRecording()
+        recording.job?.cancel()
+        scope.launch { recording.runner.cancel() }
+    }
+
+    private fun showActions(scrollY: Int = 0) {
+        val current = script ?: return
+        windows.showPanel("动作列表", alignStart = true, draggable = true, scrollY = scrollY) {
+            addView(windows.button("列表设置 · ${current.repeatCount} 次", alignStart = true, onClick = ::editLoop))
+            if (current.steps.isEmpty()) addView(windows.label("还没有动作"))
+            current.steps.forEachIndexed { index, step ->
+                val row = windows.row()
+                val details = buildList {
+                    if (!step.enabled) add("已禁用")
+                    if (step.followGlobalSwipeDuration) add("跟随全局")
+                    else if (step.duration > 0) add("${step.duration} ms")
+                    if (step.repeatCount > 1) add("${step.repeatCount} 次")
+                    if (step.waitBefore > 0) add("${step.waitBefore}ms")
+                }
+                val title = "${index + 1}. ${step.action.title}"
+                val summary = if (details.isEmpty()) title else "$title\n${details.joinToString(" · ")}"
+                row.addView(windows.label(summary).apply { gravity = Gravity.START }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.6f))
+
+                fun addControl(text: String, onClick: () -> Unit) =
+                    windows.button(text, alignStart = true, onClick = onClick).apply {
+                        contentDescription = "$text ${index + 1}. ${step.action.title}"
+                        row.addView(this, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    }
+
+                addControl("编辑") {
+                    val position = windows.panelScrollY
+                    editAction(index) { showActions(position) }
+                }
+                addControl("运行") { runScript(singleActionIndex = index) }.apply {
+                    isEnabled = step.enabled
+                    if (!isEnabled) alpha = 0.5f
+                }
+                addControl(if (step.enabled) "禁用" else "启用") { toggleAction(index) }
+                addControl("删除") { deleteAction(index) }
+                addControl("上下") { showMoveOptions(index) }.apply {
+                    contentDescription = "上下移动 $title"
+                    isEnabled = current.steps.size > 1
+                    if (!isEnabled) alpha = 0.5f
+                }
+                addView(row)
             }
-            val globalDuration = if (step.action == GestureAction.SWIPE) {
-                val millis = settingsStore.read().swipeDuration
-                windows.checkBox("跟随全局滑动时长（$millis 毫秒）", step.followGlobalSwipeDuration).also(::addView)
-            } else null
-            val input = parameter?.let {
-                addView(windows.label("$it（毫秒）"))
-                val displayedDuration = if (step.followGlobalSwipeDuration) settingsStore.read().swipeDuration else step.duration
-                windows.edit(displayedDuration.toString(), it).apply {
-                    inputType = InputType.TYPE_CLASS_NUMBER
+            addView(windows.button("完成", alignStart = true) { renderEditor() })
+        }
+    }
+
+    private fun editAction(index: Int, onClose: () -> Unit = windows::closePanel) {
+        val current = script ?: return
+        val step = current.steps.getOrNull(index) ?: return
+        val actions = GestureAction.entries.filter { it != GestureAction.WAIT || it == step.action }
+        windows.showPanel("编辑第 ${index + 1} 个动作", focusable = true) {
+            var selectedAction = step.action
+            var durationInput: EditText? = null
+            var globalDuration: CheckBox? = null
+            val parameters = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+            fun stepForSelectedAction(base: GestureStep): GestureStep {
+                if (base.action == selectedAction) return base
+                return current.screen.changeAction(base, selectedAction, index).withLongPressMinimum()
+            }
+
+            fun showParameters() {
+                val draft = stepForSelectedAction(script?.steps?.getOrNull(index) ?: step)
+                parameters.removeAllViews()
+                if (draft.action.usesPoint) {
+                    val coordinates = "落点 (${draft.start.x}, ${draft.start.y})" +
+                        if (draft.action == GestureAction.SWIPE) " → (${draft.end.x}, ${draft.end.y})" else ""
+                    parameters.addView(windows.label(coordinates))
+                }
+                val swipeDuration = if (draft.action == GestureAction.SWIPE) settingsStore.read().swipeDuration else null
+                globalDuration = swipeDuration?.let {
+                    windows.checkBox("跟随全局滑动时长（$it 毫秒）", draft.followGlobalSwipeDuration).also(parameters::addView)
+                }
+                durationInput = draft.action.parameter?.let {
+                    val displayedDuration = if (draft.followGlobalSwipeDuration) swipeDuration ?: draft.duration else draft.duration
+                    parameters.addNumberField("$it（ms）", displayedDuration)
+                }?.apply {
                     isEnabled = globalDuration?.isChecked != true
-                    addView(this)
                 }
+                globalDuration?.setOnCheckedChangeListener { _, checked -> durationInput?.isEnabled = !checked }
             }
-            globalDuration?.setOnCheckedChangeListener { _, checked -> input?.isEnabled = !checked }
-            addView(windows.button("删除此动作") {
-                val current = checkNotNull(script)
-                updateSteps(current.steps.toMutableList().apply { removeAt(index) })
-                renderEditor()
-                showActions()
-            })
-            addView(windows.button("完成", primary = true) {
-                val follows = globalDuration?.isChecked == true
-                val duration = if (input == null || follows) step.duration else input.text.toString().toIntOrNull()
-                if (duration == null || duration !in step.action.durationRange) {
-                    input?.error = "请输入 ${step.action.durationRange.first}–${step.action.durationRange.last} 毫秒"
-                    return@button
+
+            addView(windows.label("动作类型"))
+            addView(windows.actionChoices(actions, selectedAction) { action ->
+                if (action != selectedAction) {
+                    selectedAction = action
+                    showParameters()
                 }
-                replaceStep(index, step.copy(duration = duration, followGlobalSwipeDuration = follows))
-                renderEditor()
             })
-            addView(windows.button("取消", onClick = windows::closePanel))
+            addView(parameters)
+            showParameters()
+            val count = addNumberField("执行次数", step.repeatCount)
+            val wait = addNumberField("每次执行前等待（ms）", step.waitBefore)
+            addView(windows.button("完成", primary = true) {
+                val currentStep = script?.steps?.getOrNull(index) ?: return@button
+                val draft = stepForSelectedAction(currentStep)
+                val follows = globalDuration?.isChecked == true
+                val input = durationInput
+                val duration = if (input == null || follows) draft.duration
+                    else input.readNumber(draft.action.durationRange) ?: return@button
+                val repetitions = count.readNumber(EXECUTION_COUNT_RANGE) ?: return@button
+                val millis = wait.readNumber(EXECUTION_WAIT_RANGE) ?: return@button
+                replaceStep(index, draft.copy(
+                    duration = duration,
+                    followGlobalSwipeDuration = follows,
+                    repeatCount = repetitions,
+                    waitBefore = millis,
+                ))
+                renderEditor()
+                onClose()
+            })
+            addView(windows.button("取消", onClick = onClose))
         }
     }
 
     private fun editLoop() {
         val current = script ?: return
-        windows.showPanel("循环设置", focusable = true) {
-            val range = GestureScript.REPEAT_COUNT_RANGE
-            addView(windows.label("执行次数（${range.first}–${range.last} 次）"))
-            val count = windows.edit(current.repeatCount.toString(), "执行次数").apply { inputType = InputType.TYPE_CLASS_NUMBER }
-            addView(count)
-            addView(windows.label("循环间隔（毫秒）"))
-            val interval = windows.edit(current.repeatInterval.toString(), "循环间隔").apply { inputType = InputType.TYPE_CLASS_NUMBER }
-            addView(interval)
+        val position = windows.panelScrollY
+        windows.showPanel("列表设置", focusable = true) {
+            val count = addNumberField("列表执行次数", current.repeatCount)
+            val wait = addNumberField("每轮开始前等待（ms）", current.waitBefore)
+            if (!current.waitBeforeFirstRound && current.waitBefore > 0) {
+                addView(windows.label("旧脚本从第二轮开始等待。应用后，第一轮也按此时间等待。"))
+            }
             addView(windows.button("应用", primary = true) {
-                val repetitions = count.text.toString().toIntOrNull()
-                val millis = interval.text.toString().toIntOrNull()
-                if (repetitions == null || repetitions !in range) {
-                    count.error = "请输入 ${range.first} 到 ${range.last}"
-                    return@button
-                }
-                if (millis == null || millis !in GestureScript.REPEAT_INTERVAL_RANGE) {
-                    interval.error = "请输入 0 到 3600000 毫秒"
-                    return@button
-                }
+                val repetitions = count.readNumber(EXECUTION_COUNT_RANGE) ?: return@button
+                val millis = wait.readNumber(EXECUTION_WAIT_RANGE) ?: return@button
                 val previous = checkNotNull(script)
-                val updated = previous.copy(repeatCount = repetitions, repeatInterval = millis)
+                val updated = previous.copy(repeatCount = repetitions, waitBefore = millis, waitBeforeFirstRound = true)
                 if (previous != updated) {
                     script = updated
                     dirty = true
                 }
-                showActions()
+                showActions(position)
             })
-            addView(windows.button("取消", onClick = ::showActions))
+            addView(windows.button("取消") { showActions(position) })
         }
     }
 
-    private fun moveStep(from: Int, to: Int) {
+    private fun LinearLayout.addNumberField(label: String, value: Int): EditText {
+        addView(windows.label(label))
+        return windows.edit(value.toString(), label).apply { inputType = InputType.TYPE_CLASS_NUMBER }.also(::addView)
+    }
+
+    private fun EditText.readNumber(range: IntRange): Int? {
+        val value = text.toString().toIntOrNull()?.takeIf { it in range }
+        if (value == null) error = "请输入 ${range.first}–${range.last}"
+        return value
+    }
+
+    private fun toggleAction(index: Int) {
+        val step = script?.steps?.getOrNull(index) ?: return
+        val position = windows.panelScrollY
+        replaceStep(index, step.copy(enabled = !step.enabled))
+        showActions(position)
+    }
+
+    private fun deleteAction(index: Int) {
         val current = script ?: return
-        updateSteps(current.steps.toMutableList().apply { add(to, removeAt(from)) })
+        val position = windows.panelScrollY
+        updateSteps(current.steps.toMutableList().apply { removeAt(index) })
         renderEditor()
-        showActions()
+        showActions(position)
+    }
+
+    private fun showMoveOptions(index: Int) {
+        val current = script ?: return
+        val position = windows.panelScrollY
+        fun moveTo(target: Int) {
+            val steps = script?.steps ?: return
+            updateSteps(steps.toMutableList().apply { add(target, removeAt(index)) })
+            renderEditor()
+            showActions(position)
+        }
+        windows.showPanel("移动第 ${index + 1} 个动作", alignStart = true) {
+            if (index > 0) addView(windows.button("上移", alignStart = true) { moveTo(index - 1) })
+            if (index < current.steps.lastIndex) addView(windows.button("下移", alignStart = true) { moveTo(index + 1) })
+            addView(windows.button("取消", alignStart = true) { showActions(position) })
+        }
     }
 
     private fun replaceStep(index: Int, step: GestureStep) {
@@ -351,6 +547,10 @@ class GestureOverlayService : Service() {
 
     private fun requestClose() {
         if (saving || activeRun != null) return
+        activeRecording?.let {
+            stopRecording(it.id)
+            return
+        }
         if (!dirty) {
             finishSession()
             return
@@ -362,11 +562,17 @@ class GestureOverlayService : Service() {
         }
     }
 
-    private fun runScript() {
-        val current = script ?: return
-        if (saving || activeRun != null) return
+    private fun runScript(singleActionIndex: Int? = null) {
+        val original = script ?: return
+        if (saving || activeRun != null || activeRecording != null) return
+        val listPosition = if (singleActionIndex != null) windows.panelScrollY else null
+        val current = if (singleActionIndex == null) original else {
+            val step = original.steps.getOrNull(singleActionIndex) ?: return
+            original.copy(steps = listOf(step), repeatCount = 1, waitBefore = 0)
+        }
         val problem = runCatching {
             current.validate()
+            check(current.steps.any { it.enabled }) { "请先启用至少一个动作" }
             check(current.screen == windows.screen()) { "请先恢复到编辑脚本时的屏幕方向和尺寸" }
             check(canShowStopNotification(this)) { "请在模拟点击页允许通知，以便回放时停止" }
         }.exceptionOrNull()
@@ -374,13 +580,13 @@ class GestureOverlayService : Service() {
             showMessage(problem.message.orEmpty())
             return
         }
-        val run = ActiveGestureRun(this)
+        val run = ActiveGestureRun(this, singleActionIndex)
         val settings = settingsStore.read()
         val density = resources.displayMetrics.density
         activeRun = run
         // Enter the cleanup scope before Stop can cancel the first dispatch.
         run.job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            var outcome = "回放完成"
+            var outcome = if (singleActionIndex == null) "回放完成" else "单个动作运行完成"
             try {
                 windows.clear()
                 windows.showPlaybackControl(onPause = { togglePause(run) }, onStop = { stopPlayback(run.id) })
@@ -390,22 +596,28 @@ class GestureOverlayService : Service() {
                 run.runner.connect()
                 delay(250)
                 run.control.replay(
-                    current, settings.actionInterval,
-                    onStep = { round, index, step ->
+                    current,
+                    perform = { step ->
                         check(current.screen == windows.screen()) { "屏幕方向或尺寸已变化，回放已停止" }
-                        run.progress = "第 $round/${current.repeatCount} 轮 · ${index + 1}/${current.steps.size} · ${step.action.title}"
-                        publishRun(run)
-                        if (step.action != GestureAction.WAIT) {
-                            val input = step.forPlayback(settings, current.screen, density)
-                            if (input.action.usesPoint && windows.avoidPlaybackTouch(input.start)) {
-                                delay(80)
-                                run.control.awaitRunning()
-                            }
-                            run.runner.perform(input)
+                        val input = step.forPlayback(settings, current.screen, density)
+                        if (input.action.usesPoint && windows.avoidPlaybackTouch(input.start)) {
+                            delay(80)
+                            run.control.awaitRunning()
                         }
+                        run.runner.perform(input)
+                    },
+                    onStepStart = { round, index, repetition ->
+                        val step = current.steps[index]
+                        val count = if (step.repeatCount > 1) " · 第 $repetition/${step.repeatCount} 次" else ""
+                        run.progress = if (singleActionIndex == null) {
+                            "第 $round/${current.repeatCount} 轮 · ${index + 1}/${current.steps.size} · ${step.action.title}$count"
+                        } else {
+                            "运行 ${singleActionIndex + 1}. ${step.action.title}$count"
+                        }
+                        publishRun(run)
                     },
                     onRoundWait = { round ->
-                        run.progress = "第 $round/${current.repeatCount} 轮已完成 · 等待下一轮"
+                        run.progress = "等待第 $round/${current.repeatCount} 轮开始"
                         publishRun(run)
                     },
                 )
@@ -422,6 +634,7 @@ class GestureOverlayService : Service() {
                         if (script != null) {
                             val result = run.stopMessage ?: outcome
                             renderEditor(result)
+                            if (listPosition != null && script != null) showActions(listPosition)
                             showMessage(result)
                         }
                     }
@@ -436,10 +649,10 @@ class GestureOverlayService : Service() {
         publishRun(run)
     }
 
-    private fun stopPlayback(runId: String, message: String = "整份脚本已停止") {
+    private fun stopPlayback(runId: String, message: String? = null) {
         val run = activeRun ?: return
         if (run.id != runId || !run.control.stop()) return
-        run.stopMessage = message
+        run.stopMessage = message ?: if (run.singleActionIndex == null) "整份脚本已停止" else "单个动作已停止"
         run.job?.cancel()
         scope.launch { run.runner.cancel() }
         publishRun(run)
@@ -451,18 +664,28 @@ class GestureOverlayService : Service() {
         val message = when (state) {
             GestureRunState.RUNNING -> run.progress
             GestureRunState.PAUSED -> "已暂停 · ${run.progress}"
-            GestureRunState.STOPPED -> "正在停止整份脚本…"
+            GestureRunState.STOPPED -> if (run.singleActionIndex == null) "正在停止整份脚本…" else "正在停止单个动作…"
         }
         publish(message, run.id)
     }
 
-    private fun publish(message: String, runId: String? = null) {
-        mutableSession.value = GestureSession(active = true, runId = runId, message = message)
+    private fun publish(message: String, runId: String? = null, recordingId: String? = null) {
+        mutableSession.value = GestureSession(active = true, runId = runId, message = message, recordingId = recordingId)
         val command = Intent(this, GestureOverlayService::class.java)
-        if (runId != null) {
-            command.setAction(STOP).setData("yourdevice://gesture/stop/$runId".toUri()).putExtra(RUN_ID, runId)
-        } else {
-            command.setAction(CLOSE)
+        val stopLabel = when {
+            runId != null -> {
+                command.setAction(STOP).setData("yourdevice://gesture/stop/$runId".toUri()).putExtra(RUN_ID, runId)
+                "停止"
+            }
+            recordingId != null -> {
+                command.setAction(STOP_RECORDING).setData("yourdevice://gesture/recording/$recordingId".toUri())
+                    .putExtra(RECORDING_ID, recordingId)
+                "结束录制"
+            }
+            else -> {
+                command.setAction(CLOSE)
+                "关闭工具栏"
+            }
         }
         val pending = PendingIntent.getService(this, 0, command, PendingIntent.FLAG_IMMUTABLE)
         val notification = NotificationCompat.Builder(this, CHANNEL)
@@ -471,7 +694,7 @@ class GestureOverlayService : Service() {
             .setContentText(message)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, if (runId != null) "停止" else "关闭工具栏", pending)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, stopLabel, pending)
             .build()
         startForeground(NOTIFICATION_ID, notification)
     }
@@ -497,6 +720,9 @@ class GestureOverlayService : Service() {
         activeRun = null
         run?.control?.stop()
         run?.runner?.close()
+        val recording = activeRecording
+        activeRecording = null
+        recording?.runner?.close()
         scope.cancel()
         windows.clear()
         if (mutableSession.value.active) mutableSession.value = GestureSession()
@@ -506,10 +732,12 @@ class GestureOverlayService : Service() {
     companion object {
         internal const val EDIT = "com.seeksky.yourdevice.gestures.EDIT"
         internal const val STOP = "com.seeksky.yourdevice.gestures.STOP"
+        internal const val STOP_RECORDING = "com.seeksky.yourdevice.gestures.STOP_RECORDING"
         internal const val CLOSE = "com.seeksky.yourdevice.gestures.CLOSE"
         internal const val SCRIPT_ID = "scriptId"
         internal const val PREVIEW = "preview"
         internal const val RUN_ID = "runId"
+        internal const val RECORDING_ID = "recordingId"
         private const val CHANNEL = "gesture_scripts"
         private const val NOTIFICATION_ID = 204
         private val mutableSession = MutableStateFlow(GestureSession())

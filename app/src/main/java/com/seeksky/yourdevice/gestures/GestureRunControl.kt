@@ -49,21 +49,25 @@ internal class GestureRunControl {
 
     suspend fun replay(
         script: GestureScript,
-        actionInterval: Int,
-        onStep: suspend (round: Int, index: Int, step: GestureStep) -> Unit,
-        onRoundWait: (round: Int) -> Unit,
+        perform: suspend (GestureStep) -> Unit,
+        onStepStart: (round: Int, index: Int, repetition: Int) -> Unit = { _, _, _ -> },
+        onRoundWait: (round: Int) -> Unit = {},
     ) {
         for (round in 1..script.repeatCount) {
-            for ((index, step) in script.steps.withIndex()) {
-                awaitRunning()
-                onStep(round, index, step)
-                if (step.action == GestureAction.WAIT) waitFor(step.duration.toLong())
-                waitFor(script.steps.delayAfter(index, actionInterval))
-            }
             awaitRunning()
-            if (round < script.repeatCount && script.repeatInterval > 0) {
+            if (script.waitBefore > 0 && (round > 1 || script.waitBeforeFirstRound)) {
                 onRoundWait(round)
-                waitFor(script.repeatInterval.toLong())
+                waitFor(script.waitBefore.toLong())
+            }
+            for ((index, step) in script.steps.withIndex()) {
+                if (!step.enabled) continue
+                for (repetition in 1..step.repeatCount) {
+                    awaitRunning()
+                    onStepStart(round, index, repetition)
+                    waitFor(step.waitBefore.toLong())
+                    awaitRunning()
+                    if (step.action == GestureAction.WAIT) waitFor(step.duration.toLong()) else perform(step)
+                }
             }
         }
     }

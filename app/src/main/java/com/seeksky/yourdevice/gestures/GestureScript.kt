@@ -10,6 +10,9 @@ import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal val EXECUTION_COUNT_RANGE = 1..99_999
+internal val EXECUTION_WAIT_RANGE = 0..3_600_000
+
 internal data class ScreenPoint(val x: Int, val y: Int)
 
 internal data class GestureScreen(val width: Int, val height: Int, val rotation: Int) {
@@ -18,8 +21,28 @@ internal data class GestureScreen(val width: Int, val height: Int, val rotation:
     fun newStep(action: GestureAction, index: Int): GestureStep {
         val slot = index % 5
         val start = ScreenPoint(width / 3 + slot * (width / 15), height / 3 + slot * (height / 15))
-        val end = if (action == GestureAction.SWIPE) start.copy(y = start.y + height / 6) else start
+        val end = if (action == GestureAction.SWIPE) defaultSwipeEnd(start) else start
         return GestureStep(action, start, end, followGlobalSwipeDuration = action == GestureAction.SWIPE)
+    }
+
+    fun changeAction(step: GestureStep, action: GestureAction, index: Int): GestureStep {
+        if (step.action == action) return step
+        val defaults = newStep(action, index)
+        val start = if (step.action.usesPoint && action.usesPoint) step.start else defaults.start
+        val end = if (action == GestureAction.SWIPE) defaultSwipeEnd(start) else start
+        return defaults.copy(
+            start = start,
+            end = end,
+            repeatCount = step.repeatCount,
+            waitBefore = step.waitBefore,
+            enabled = step.enabled,
+        )
+    }
+
+    private fun defaultSwipeEnd(start: ScreenPoint): ScreenPoint {
+        val distance = (height / 6).coerceAtLeast(1)
+        val y = if (start.y + distance < height) start.y + distance else (start.y - distance).coerceAtLeast(0)
+        return start.copy(y = y)
     }
 }
 
@@ -63,6 +86,9 @@ internal data class GestureStep(
     val end: ScreenPoint = start,
     val duration: Int = action.defaultDuration,
     val followGlobalSwipeDuration: Boolean = false,
+    val repeatCount: Int = 1,
+    val waitBefore: Int = 0,
+    val enabled: Boolean = true,
 )
 
 internal data class GestureScript(
@@ -71,28 +97,29 @@ internal data class GestureScript(
     val screen: GestureScreen,
     val steps: List<GestureStep> = emptyList(),
     val repeatCount: Int = 1,
-    val repeatInterval: Int = 1_000,
+    val waitBefore: Int = 0,
+    // Older scripts stored an interval between rounds and started the first round immediately.
+    val waitBeforeFirstRound: Boolean = true,
 ) {
     val displayName: String get() = title.ifBlank { "未命名" } + ".脚本"
 
     fun validate() {
         require(steps.isNotEmpty()) { "请先添加动作" }
-        require(repeatCount in REPEAT_COUNT_RANGE && repeatInterval in REPEAT_INTERVAL_RANGE) { "循环次数或间隔超出范围" }
+        require(repeatCount in EXECUTION_COUNT_RANGE && waitBefore in EXECUTION_WAIT_RANGE) { "动作列表的执行次数或等待时间超出范围" }
+        require(steps.all { it.repeatCount in EXECUTION_COUNT_RANGE && it.waitBefore in EXECUTION_WAIT_RANGE }) {
+            "有动作的执行次数或等待时间超出范围"
+        }
         require(steps.all { step ->
             step.duration in step.action.durationRange && (!step.action.usesPoint || screen.contains(step.start)) &&
                 (step.action != GestureAction.SWIPE || screen.contains(step.end)) &&
                 (!step.followGlobalSwipeDuration || step.action == GestureAction.SWIPE)
         }) { "有动作的坐标或时长超出范围" }
     }
-
-    companion object {
-        val REPEAT_COUNT_RANGE = 1..99_999
-        val REPEAT_INTERVAL_RANGE = 0..3_600_000
-    }
 }
 
 internal class GestureScriptStore(context: Context) {
     private val folder = File(context.filesDir, "gesture-scripts")
+    private val settingsStore = GestureSettingsStore(context)
 
     fun list(): List<GestureScript> = folder.listFiles { file -> file.name.endsWith(".脚本") }.orEmpty()
         .sortedByDescending { it.lastModified() }
@@ -103,20 +130,30 @@ internal class GestureScriptStore(context: Context) {
         require(json.getInt("format") == 1) { "无法读取此版本的脚本" }
         val screen = GestureScreen(json.getInt("width"), json.getInt("height"), json.getInt("rotation"))
         val items = json.getJSONArray("steps")
-        val steps = List(items.length()) { index ->
-            val step = items.getJSONObject(index)
-            GestureStep(
-                GestureAction.valueOf(step.getString("action")),
-                ScreenPoint(step.getInt("x"), step.getInt("y")),
-                ScreenPoint(step.getInt("endX"), step.getInt("endY")),
-                step.getInt("duration"),
-                step.optBoolean("followGlobalSwipeDuration", false),
-            )
+        val legacyInterval = settingsStore.legacyActionInterval
+        val steps = buildList<GestureStep> {
+            for (index in 0 until items.length()) {
+                val step = items.getJSONObject(index)
+                val action = GestureAction.valueOf(step.getString("action"))
+                val previous = lastOrNull()?.action
+                val legacyWait = if (previous == null || previous == GestureAction.WAIT || action == GestureAction.WAIT) 0 else legacyInterval
+                add(GestureStep(
+                    action = action,
+                    start = ScreenPoint(step.getInt("x"), step.getInt("y")),
+                    end = ScreenPoint(step.getInt("endX"), step.getInt("endY")),
+                    duration = step.getInt("duration"),
+                    followGlobalSwipeDuration = step.optBoolean("followGlobalSwipeDuration", false),
+                    repeatCount = step.optInt("repeatCount", 1),
+                    waitBefore = step.optInt("waitBefore", legacyWait),
+                    enabled = step.optBoolean("enabled", true),
+                ))
+            }
         }
         return GestureScript(
             id, json.getString("title"), screen, steps,
             repeatCount = json.optInt("repeatCount", 1),
-            repeatInterval = json.optInt("repeatInterval", 1_000),
+            waitBefore = json.optInt("waitBefore", json.optInt("repeatInterval", 1_000)),
+            waitBeforeFirstRound = json.optBoolean("waitBeforeFirstRound", json.has("waitBefore")),
         ).also(GestureScript::validate)
     }
 
@@ -127,11 +164,14 @@ internal class GestureScriptStore(context: Context) {
         script.steps.forEach { step ->
             steps.put(JSONObject().put("action", step.action.name).put("duration", step.duration)
                 .put("x", step.start.x).put("y", step.start.y).put("endX", step.end.x).put("endY", step.end.y)
-                .put("followGlobalSwipeDuration", step.followGlobalSwipeDuration))
+                .put("followGlobalSwipeDuration", step.followGlobalSwipeDuration)
+                .put("repeatCount", step.repeatCount).put("waitBefore", step.waitBefore)
+                .put("enabled", step.enabled))
         }
         val json = JSONObject().put("format", 1).put("title", script.title).put("width", script.screen.width)
             .put("height", script.screen.height).put("rotation", script.screen.rotation).put("steps", steps)
-            .put("repeatCount", script.repeatCount).put("repeatInterval", script.repeatInterval)
+            .put("repeatCount", script.repeatCount).put("waitBefore", script.waitBefore)
+            .put("waitBeforeFirstRound", script.waitBeforeFirstRound)
         val file = AtomicFile(scriptFile(script.id))
         val output = file.startWrite()
         try {
