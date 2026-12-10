@@ -74,6 +74,38 @@ class UsageTimelineTest {
     }
 
     @Test
+    fun stoppedWithoutPauseEndsUsageAndDoesNotRestartOnUnlockOrTheNextDay() {
+        val events = listOf(
+            UsageEvent(1_000, SCREEN_ON),
+            UsageEvent(2_000, RESUMED, "map", "Map"),
+            UsageEvent(4_000, STOPPED, "map", "Map"),
+            UsageEvent(4_000, RESUMED, "launcher", "Home"),
+            UsageEvent(4_500, LOCKED),
+            UsageEvent(5_000, SCREEN_OFF),
+            UsageEvent(7_000, SCREEN_ON),
+            UsageEvent(8_000, UNLOCKED),
+        )
+
+        assertEquals(listOf(UsageInterval(2_000, 4_000)), buildUsageTimeline(events, 0, 6_000).apps.getValue("map"))
+        assertFalse(buildUsageTimeline(events, 6_000, 10_000).apps.containsKey("map"))
+    }
+
+    @Test
+    fun stopAfterPauseKeepsAnotherActivityOfTheSameAppRunning() {
+        val events = listOf(
+            UsageEvent(1_000, SCREEN_ON),
+            UsageEvent(2_000, RESUMED, "reader", "Library"),
+            UsageEvent(2_500, RESUMED, "reader", "Book"),
+            UsageEvent(3_000, PAUSED, "reader", "Library"),
+            UsageEvent(4_000, STOPPED, "reader", "Library"),
+            UsageEvent(6_000, PAUSED, "reader", "Book"),
+            UsageEvent(7_000, STOPPED, "reader", "Book"),
+        )
+
+        assertEquals(listOf(UsageInterval(2_000, 6_000)), buildUsageTimeline(events, 0, 10_000).apps.getValue("reader"))
+    }
+
+    @Test
     fun restartDoesNotExtendOpenIntervalsAcrossAnUnknownShutdown() {
         val timeline = buildUsageTimeline(
             listOf(
@@ -132,5 +164,18 @@ class UsageTimelineTest {
         assertEquals(listOf(UsageInterval(2_000, 4_000)), timeline.apps.getValue("reader"))
         assertEquals(5_000L, timeline.screenDuration)
         assertEquals(listOf(SCREEN_ON, SCREEN_ON, UNLOCKED, SCREEN_OFF), timeline.screenEvents.map { it.kind })
+    }
+
+    @Test
+    fun samePackageInOwnerAndCloneKeepsSeparateDurationsAndDetails() {
+        val owner = UsageTimeline(mapOf("reader" to listOf(UsageInterval(1_000, 7_000))), emptyList(), 0)
+        val clone = UsageTimeline(mapOf("reader" to listOf(UsageInterval(2_000, 4_000))), emptyList(), 0)
+
+        val rows = mergedAppUsage(mapOf(0 to owner, 128 to clone), localUserId = 0) { "阅读" }
+
+        assertEquals(listOf(UsageAppKey(0, "reader"), UsageAppKey(128, "reader")), rows.map { it.key })
+        assertEquals(listOf("机主", "分身"), rows.map { it.spaceLabel })
+        assertEquals(listOf(6_000L, 2_000L), rows.map { it.duration })
+        assertEquals(listOf(UsageInterval(2_000, 4_000)), rows.last().intervals)
     }
 }

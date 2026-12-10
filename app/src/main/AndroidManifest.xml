@@ -38,6 +38,14 @@
             android:exported="true"
             android:permission="android.permission.BIND_JOB_SERVICE" />
         <service
+            android:name=".BackgroundRunService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled background operation with a visible notification and an explicit stop action." />
+        </service>
+        <service
             android:name=".gestures.GestureOverlayService"
             android:exported="false"
             android:foregroundServiceType="specialUse">

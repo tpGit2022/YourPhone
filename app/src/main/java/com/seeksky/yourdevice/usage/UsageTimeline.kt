@@ -1,7 +1,9 @@
 package com.seeksky.yourdevice.usage
 
+import java.io.Serializable
+
 internal enum class UsageEventKind {
-    RESUMED, PAUSED, SCREEN_ON, SCREEN_OFF, LOCKED, UNLOCKED, SHUTDOWN, STARTUP,
+    RESUMED, PAUSED, SCREEN_ON, SCREEN_OFF, LOCKED, UNLOCKED, SHUTDOWN, STARTUP, STOPPED,
 }
 
 internal data class UsageEvent(
@@ -22,6 +24,39 @@ internal data class UsageTimeline(
     val screenEvents: List<UsageEvent>,
     val screenDuration: Long,
 )
+
+internal data class UsageAppKey(val userId: Int, val packageName: String) : Serializable
+
+internal data class AppUsage(
+    val key: UsageAppKey,
+    val label: String,
+    val spaceLabel: String?,
+    val intervals: List<UsageInterval>,
+) {
+    val duration = intervals.sumOf { it.duration }
+}
+
+internal fun mergedAppUsage(
+    timelines: Map<Int, UsageTimeline>,
+    localUserId: Int,
+    label: (UsageAppKey) -> String,
+): List<AppUsage> {
+    val cloneCounts = timelines.asSequence().filter { it.key != localUserId }
+        .flatMap { it.value.apps.keys.asSequence() }.groupingBy { it }.eachCount()
+    return timelines.flatMap { (userId, timeline) ->
+        timeline.apps.map { (packageName, intervals) ->
+            val key = UsageAppKey(userId, packageName)
+            val clones = cloneCounts[packageName] ?: 0
+            val spaceLabel = when {
+                userId != localUserId -> if (clones > 1) "分身 $userId" else "分身"
+                clones > 0 -> if (localUserId == 0) "机主" else "当前空间"
+                else -> null
+            }
+            AppUsage(key, label(key), spaceLabel, intervals)
+        }
+    }.sortedWith(compareByDescending<AppUsage> { it.duration }
+        .thenBy { it.label }.thenBy { it.key.packageName }.thenBy { it.key.userId })
+}
 
 private const val ACTIVITY_HANDOFF_MILLIS = 1_000L
 
@@ -124,7 +159,7 @@ internal fun buildUsageTimeline(events: List<UsageEvent>, dayStart: Long, end: L
                 }
                 lastPausedPackage = null
             }
-            UsageEventKind.PAUSED -> {
+            UsageEventKind.PAUSED, UsageEventKind.STOPPED -> {
                 val packageName = event.packageName ?: continue
                 val activities = resumed[packageName] ?: continue
                 activities.remove(event.activity)

@@ -93,12 +93,6 @@ internal class DevicePackages(context: Context) {
         }
     }
 
-    private fun readCloneParents(): Map<Int, Int> {
-        val result = ShizukuShell.execute("user", listOf("list", "-v"))
-        result.failure()?.let { throw IOException(it) }
-        return parseCloneParents(result.output)
-    }
-
     private fun verifySpaces(vararg spaces: DeviceSpace) {
         val currentSpaces = querySpaces().associateBy { it.id }
         for (space in spaces) {
@@ -116,4 +110,10 @@ internal class DevicePackages(context: Context) {
         }.getOrNull()
         space.copy(serial = serial)
     }
+}
+
+internal fun readCloneParents(): Map<Int, Int> {
+    val result = ShizukuShell.execute("user", listOf("list", "-v"))
+    result.failure()?.let { throw IOException(it) }
+    return parseCloneParents(result.output)
 }

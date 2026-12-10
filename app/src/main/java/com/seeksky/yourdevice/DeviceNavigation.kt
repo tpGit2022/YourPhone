@@ -147,7 +147,7 @@ internal fun DeviceNavigation(viewModel: AppsViewModel, onOpenShizuku: () -> Uni
                     DevicePage.APPS -> AppsScreen(viewModel, active = index == pager.settledPage, onOpenShizuku)
                     DevicePage.GESTURES -> GestureScriptsScreen(viewModel, onOpenShizuku)
                     DevicePage.SHORTCUTS -> SettingsShortcutsPage(viewModel, onOpenShizuku)
-                    DevicePage.RESERVED -> UsageStatsScreen(active = index == pager.settledPage)
+                    DevicePage.RESERVED -> UsageStatsScreen(index == pager.settledPage, viewModel, onOpenShizuku)
                     DevicePage.ABOUT -> SectionPage(DevicePage.ABOUT) {
                         Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
                             Row(
@@ -162,6 +162,7 @@ internal fun DeviceNavigation(viewModel: AppsViewModel, onOpenShizuku: () -> Uni
                                 }
                             }
                         }
+                        BackgroundRunSetting()
                         SectionAction("关于本机", Graphic.INFO) { showingDeviceInfo = true }
                         SectionAction("导航排序", Graphic.REORDER) { editingOrder = true }
                     }

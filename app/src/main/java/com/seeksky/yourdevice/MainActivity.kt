@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        BackgroundRunService.restore(this)
         viewModel.checkConnection()
         lifecycleScope.launch { syncUsageHistory(applicationContext) }
     }

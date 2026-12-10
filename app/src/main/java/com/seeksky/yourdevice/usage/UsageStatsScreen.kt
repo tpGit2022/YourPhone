@@ -48,6 +48,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.seeksky.yourdevice.AppsViewModel
+import com.seeksky.yourdevice.ConnectionState
 import com.seeksky.yourdevice.Graphic
 import com.seeksky.yourdevice.PackageIcon
 import com.seeksky.yourdevice.Symbol
@@ -61,13 +64,15 @@ import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun UsageStatsScreen(active: Boolean) {
+internal fun UsageStatsScreen(active: Boolean, viewModel: AppsViewModel, onOpenShizuku: () -> Unit) {
     val context = LocalContext.current
+    val appsState by viewModel.state.collectAsStateWithLifecycle()
+    val connection = appsState.connection
     var selectedDay by rememberSaveable { mutableStateOf<Long?>(null) }
     var screenTab by rememberSaveable { mutableStateOf(false) }
     var pickingDate by rememberSaveable { mutableStateOf(false) }
     var showingBackgroundSettings by rememberSaveable { mutableStateOf(false) }
-    var detailPackage by rememberSaveable { mutableStateOf<String?>(null) }
+    var detailApp by rememberSaveable { mutableStateOf<UsageAppKey?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
     var handledRefresh by remember { mutableIntStateOf(0) }
     var resumed by remember { mutableStateOf(false) }
@@ -79,7 +84,7 @@ internal fun UsageStatsScreen(active: Boolean) {
     val today = LocalDate.now()
     val date = selectedDay?.let(LocalDate::ofEpochDay)?.coerceAtMost(today) ?: today
     val state by key(date, refresh) {
-        produceState<UsageLoad>(UsageLoad.Loading, context, active, resumed) {
+        produceState<UsageLoad>(UsageLoad.Loading, context, active, resumed, connection) {
             if (active && resumed) {
                 value = readUsage(context.applicationContext, date, forceSync = refresh != handledRefresh)
                 handledRefresh = refresh
@@ -90,7 +95,7 @@ internal fun UsageStatsScreen(active: Boolean) {
 
     fun selectDate(day: LocalDate) {
         selectedDay = if (day == today) null else day.toEpochDay()
-        detailPackage = null
+        detailApp = null
     }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -125,7 +130,8 @@ internal fun UsageStatsScreen(active: Boolean) {
                 val archiveNote = buildList {
                     data.lastArchivedTime?.let { add("最近归档 ${Instant.ofEpochMilli(it).atZone(data.zone).format(archiveTimeFormat)}") }
                     if (data.syncStatus == UsageSyncStatus.UNAVAILABLE) add("暂时无法同步")
-                    if (data.partialDay) add("当天仅有部分记录")
+                    val partial = if (screenTab) data.partialScreenDay else data.partialDay
+                    if (partial) add("当天仅有部分记录")
                 }.joinToString(" · ")
                 if (archiveNote.isNotEmpty()) {
                     Text(
@@ -149,6 +155,24 @@ internal fun UsageStatsScreen(active: Boolean) {
                 Tab(selected = !screenTab, onClick = { screenTab = false }, text = { Text("应用") })
                 Tab(selected = screenTab, onClick = { screenTab = true }, text = { Text("屏幕") })
             }
+            if (!screenTab && data?.cloneStatus == CloneUsageStatus.NEEDS_SHIZUKU) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("连接 Shizuku 后同步分身记录。", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    if (connection == ConnectionState.NEEDS_PERMISSION) {
+                        TextButton(onClick = viewModel::requestPermission) { Text("授权") }
+                    } else {
+                        TextButton(onClick = onOpenShizuku) { Text("打开 Shizuku") }
+                    }
+                }
+            } else if (!screenTab && data?.cloneStatus == CloneUsageStatus.UNAVAILABLE) {
+                Text(
+                    "分身记录暂时无法同步", Modifier.padding(start = 20.dp, top = 8.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
 
             when (val day = state) {
                 UsageLoad.Loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -156,7 +180,7 @@ internal fun UsageStatsScreen(active: Boolean) {
                 is UsageLoad.Ready -> key(date, screenTab) {
                     if (!day.hasHistory) UsageMessage("当天没有已归档的记录")
                     else if (screenTab) ScreenUsage(day)
-                    else AppUsageList(day.apps) { detailPackage = it }
+                    else AppUsageList(day.apps) { detailApp = it }
                 }
             }
         }
@@ -205,8 +229,8 @@ internal fun UsageStatsScreen(active: Boolean) {
         )
     }
     if (active && data != null) {
-        data.apps.firstOrNull { it.packageName == detailPackage }?.let { app ->
-            AppUsageDetails(app, date, data.zone, onDismiss = { detailPackage = null })
+        data.apps.firstOrNull { it.key == detailApp }?.let { app ->
+            AppUsageDetails(app, date, data.zone, onDismiss = { detailApp = null })
         }
     }
 }
@@ -226,15 +250,15 @@ private fun UsageMessage(title: String, message: String? = null) {
 }
 
 @Composable
-private fun AppUsageList(apps: List<AppUsage>, onSelect: (String) -> Unit) {
+private fun AppUsageList(apps: List<AppUsage>, onSelect: (UsageAppKey) -> Unit) {
     if (apps.isEmpty()) {
         UsageMessage("当天没有应用使用记录")
         return
     }
     LazyColumn(contentPadding = usageListPadding, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(apps, key = { it.packageName }) { app ->
+        items(apps, key = { it.key }) { app ->
             Surface(
-                onClick = { onSelect(app.packageName) },
+                onClick = { onSelect(app.key) },
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -244,10 +268,10 @@ private fun AppUsageList(apps: List<AppUsage>, onSelect: (String) -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    PackageIcon(app.packageName, app.label)
+                    PackageIcon(app.key.packageName, app.label)
                     Column(Modifier.weight(1f)) {
                         Text(app.label, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("使用 ${app.intervals.size} 次", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(usageCount(app), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Text(usageDuration(app.duration), style = MaterialTheme.typography.labelLarge)
                     Symbol(Graphic.CHEVRON)
@@ -268,10 +292,10 @@ private fun AppUsageDetails(app: AppUsage, date: LocalDate, zone: ZoneId, onDism
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    PackageIcon(app.packageName, app.label)
+                    PackageIcon(app.key.packageName, app.label)
                     Column(Modifier.weight(1f)) {
                         Text(app.label, style = MaterialTheme.typography.titleLarge)
-                        Text("累计 ${usageDuration(app.duration)} · ${app.intervals.size} 次", style = MaterialTheme.typography.bodyMedium)
+                        Text("累计 ${usageDuration(app.duration)} · ${usageCount(app)}", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
             }
@@ -287,6 +311,9 @@ private fun AppUsageDetails(app: AppUsage, date: LocalDate, zone: ZoneId, onDism
         }
     }
 }
+
+private fun usageCount(app: AppUsage): String = app.spaceLabel?.let { "$it · 使用 ${app.intervals.size} 次" }
+    ?: "使用 ${app.intervals.size} 次"
 
 @Composable
 private fun ScreenUsage(data: UsageLoad.Ready) {

@@ -11,22 +11,23 @@ import android.os.Process
 import android.os.SystemClock
 import android.os.UserManager
 import android.util.Log
+import com.seeksky.yourdevice.PER_USER_UID_RANGE
+import com.seeksky.yourdevice.readCloneParents
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-
-internal data class AppUsage(val packageName: String, val label: String, val intervals: List<UsageInterval>) {
-    val duration = intervals.sumOf { it.duration }
-}
+import rikka.shizuku.Shizuku
 
 internal enum class UsageSyncStatus { UP_TO_DATE, ACCESS_REQUIRED, UNAVAILABLE }
+internal enum class CloneUsageStatus { UP_TO_DATE, NEEDS_SHIZUKU, UNAVAILABLE }
 
 internal sealed interface UsageLoad {
     data object Loading : UsageLoad
@@ -39,27 +40,36 @@ internal sealed interface UsageLoad {
         val lastArchivedTime: Long?,
         val hasHistory: Boolean,
         val partialDay: Boolean,
+        val partialScreenDay: Boolean,
         val syncStatus: UsageSyncStatus,
+        val cloneStatus: CloneUsageStatus?,
     ) : UsageLoad
 }
 
 private const val TAG = "UsageHistory"
 private const val SYNC_THROTTLE_MS = 30_000L
+private val localUserId = Process.myUid() / PER_USER_UID_RANGE
 private val archiveLock = Mutex()
 private var archive: UsageArchive? = null
 private var lastQueryElapsed: Long? = null
+private var lastCloneQueryElapsed: Long? = null
 
 private fun usageArchive(context: Context): UsageArchive =
-    archive ?: UsageArchive(context.applicationContext).also { archive = it }
+    archive ?: UsageArchive(context.applicationContext, localUserId).also { archive = it }
 
 internal suspend fun syncUsageHistory(context: Context, scheduleBackground: Boolean = true): UsageSyncStatus =
     withContext(Dispatchers.IO) {
-        archiveLock.withLock { synchronizeUsage(context, force = false, scheduleBackground = scheduleBackground) }
+        archiveLock.withLock {
+            val status = synchronizeUsage(context, force = false, scheduleBackground = scheduleBackground)
+            if (status != UsageSyncStatus.ACCESS_REQUIRED) synchronizeClones(context, force = false)
+            status
+        }
     }
 
 internal suspend fun readUsage(context: Context, date: LocalDate, forceSync: Boolean): UsageLoad = withContext(Dispatchers.IO) {
     archiveLock.withLock {
         val syncStatus = synchronizeUsage(context, forceSync, scheduleBackground = true)
+        val cloneStatus = if (syncStatus == UsageSyncStatus.ACCESS_REQUIRED) null else synchronizeClones(context, forceSync)
         try {
             val store = usageArchive(context)
             val zone = ZoneId.systemDefault()
@@ -69,20 +79,25 @@ internal suspend fun readUsage(context: Context, date: LocalDate, forceSync: Boo
                 date.atStartOfDay(zone).toInstant().toEpochMilli(),
                 minOf(date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli(), now.toEpochMilli()),
             )
-            val coverage = if (day.end > day.start) store.coverage(day.start, day.end) else emptyList()
+            val coverage = if (day.end > day.start) store.coverage(day.start, day.end) else emptyMap()
             val contextStart = date.minusDays(2).atStartOfDay(zone).toInstant().toEpochMilli()
-            val timeline = buildArchivedTimeline(coverage, day, contextStart, store::events)
-            val apps = timeline.apps.map { (name, intervals) ->
+            val timelines = coverage.mapValues { (userId, ranges) ->
+                buildArchivedTimeline(ranges, day, contextStart) { start, end -> store.events(userId, start, end) }
+            }
+            val apps = mergedAppUsage(timelines, localUserId) { (userId, name) ->
                 ensureActive()
-                val label = packageLabel(context.packageManager, name) ?: store.label(name) ?: name
-                AppUsage(name, label, intervals)
-            }.sortedWith(compareByDescending<AppUsage> { it.duration }.thenBy { it.label }.thenBy { it.packageName })
-            val partial = coverage.firstOrNull()?.let {
-                coverage.size > 1 || it.start > day.start || (date < today && it.end < day.end)
-            } ?: false
+                packageLabel(context.packageManager, name) ?: store.label(userId, name) ?: store.label(localUserId, name) ?: name
+            }
+            val screen = timelines[localUserId]
+            fun partial(ranges: List<UsageCoverage>) = ranges.isNotEmpty() &&
+                (ranges.size > 1 || ranges.first().start > day.start || (date < today && ranges.last().end < day.end))
+            val partialApps = coverage.values.any { ranges ->
+                partial(ranges)
+            }
             UsageLoad.Ready(
-                apps, timeline.screenEvents.asReversed(), timeline.screenDuration, zone,
-                store.latestArchivedTime(), coverage.isNotEmpty(), partial, syncStatus,
+                apps, screen?.screenEvents.orEmpty().asReversed(), screen?.screenDuration ?: 0L, zone,
+                store.latestArchivedTime(localUserId), coverage.isNotEmpty(), partialApps, partial(coverage[localUserId].orEmpty()),
+                syncStatus, cloneStatus,
             )
         } catch (error: SQLiteException) {
             Log.w(TAG, "Could not read usage history", error)
@@ -110,24 +125,11 @@ private suspend fun synchronizeUsage(context: Context, force: Boolean, scheduleB
     if (context.getSystemService(UserManager::class.java)?.isUserUnlocked != true) return UsageSyncStatus.UNAVAILABLE
 
     return try {
-        val store = usageArchive(context)
-        val end = System.currentTimeMillis()
-        val earliest = (end - TimeUnit.DAYS.toMillis(30)).coerceAtLeast(0L)
-        val previousEnd = store.latestArchivedTime()?.takeIf { it <= end }
-        val overlapStart = previousEnd?.minus(TimeUnit.DAYS.toMillis(1))?.coerceAtLeast(earliest) ?: earliest
-        var batch = readSystemEvents(manager, overlapStart, end) ?: return UsageSyncStatus.UNAVAILABLE
-        // After a quiet stretch, check the rest of the retained history before recording a gap.
-        if (previousEnd != null && overlapStart > earliest && batch.firstEventTime?.let { it > previousEnd } == true) {
-            batch = readSystemEvents(manager, earliest, end) ?: return UsageSyncStatus.UNAVAILABLE
+        val synced = archiveUsage(context, localUserId) { start, end ->
+            val coroutine = currentCoroutineContext()
+            manager.queryEvents(start, end)?.let { readUsageBatch(it, start, end) { coroutine.ensureActive() } }
         }
-        batch.firstEventTime?.let { start ->
-            val packages = context.packageManager
-            val labels = batch.events.asSequence().filter { it.kind == UsageEventKind.RESUMED }
-                .mapNotNull { it.packageName }.distinct()
-                .mapNotNull { name -> packageLabel(packages, name)?.let { name to it } }.toMap()
-            currentCoroutineContext().ensureActive()
-            store.append(batch.events, labels, UsageCoverage(start, end))
-        }
+        if (!synced) return UsageSyncStatus.UNAVAILABLE
         lastQueryElapsed = SystemClock.elapsedRealtime()
         UsageSyncStatus.UP_TO_DATE
     } catch (_: SecurityException) {
@@ -138,22 +140,98 @@ private suspend fun synchronizeUsage(context: Context, force: Boolean, scheduleB
     }
 }
 
-private data class UsageBatch(val firstEventTime: Long?, val events: List<UsageEvent>)
+private suspend fun synchronizeClones(context: Context, force: Boolean): CloneUsageStatus {
+    val authorized = runCatching {
+        Shizuku.pingBinder() && !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+    if (!authorized) {
+        lastCloneQueryElapsed = null
+        return CloneUsageStatus.NEEDS_SHIZUKU
+    }
+    if (!force && lastCloneQueryElapsed?.let { SystemClock.elapsedRealtime() - it < SYNC_THROTTLE_MS } == true) {
+        return CloneUsageStatus.UP_TO_DATE
+    }
+    return try {
+        val clones = readCloneParents().filterValues { it == localUserId }.keys
+        val synced = clones.isEmpty() || withCloneUsageService(context) { service ->
+            var complete = true
+            for (userId in clones) {
+                if (!archiveUsage(context, userId) { start, end -> service.readRange(userId, start, end) }) complete = false
+            }
+            complete
+        }
+        if (!synced) return CloneUsageStatus.UNAVAILABLE
+        lastCloneQueryElapsed = SystemClock.elapsedRealtime()
+        CloneUsageStatus.UP_TO_DATE
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        Log.w(TAG, "Could not synchronize clone usage", error)
+        CloneUsageStatus.UNAVAILABLE
+    }
+}
 
-private suspend fun readSystemEvents(manager: UsageStatsManager, start: Long, end: Long): UsageBatch? {
-    val history = manager.queryEvents(start, end) ?: return null
+private suspend fun ICloneUsage.readRange(userId: Int, start: Long, end: Long): UsageBatch? {
+    var firstEventTime: Long? = null
+    val events = mutableListOf<UsageEvent>()
+    var from = start
+    while (from < end) {
+        currentCoroutineContext().ensureActive()
+        val until = minOf(end, from + TimeUnit.DAYS.toMillis(1))
+        val batch = readBatch(userId, from, until)
+        if (batch != null) {
+            if (firstEventTime == null) firstEventTime = batch.firstEventTime
+            events.addAll(batch.events)
+        }
+        from = until
+    }
+    return firstEventTime?.let { UsageBatch(it, events) }
+}
+
+private suspend fun archiveUsage(
+    context: Context,
+    userId: Int,
+    read: suspend (start: Long, end: Long) -> UsageBatch?,
+): Boolean {
+    val store = usageArchive(context)
+    val end = System.currentTimeMillis()
+    val earliest = (end - TimeUnit.DAYS.toMillis(30)).coerceAtLeast(0L)
+    val previousEnd = store.latestArchivedTime(userId)?.takeIf { it <= end }
+    // Older archives omitted ACTIVITY_STOPPED, including events before the usual overlap window.
+    val backfillStoppedEvents = !store.hasBackfilledStoppedEvents(userId)
+    val overlapStart = if (backfillStoppedEvents || previousEnd == null) earliest
+        else (previousEnd - TimeUnit.DAYS.toMillis(1)).coerceAtLeast(earliest)
+    var batch = read(overlapStart, end) ?: return false
+    // After a quiet stretch, check the rest of the retained history before recording a gap.
+    if (previousEnd != null && overlapStart > earliest && batch.firstEventTime?.let { it > previousEnd } == true) {
+        batch = read(earliest, end) ?: return false
+    }
+    batch.firstEventTime?.let { start ->
+        val packages = context.packageManager
+        val labels = batch.events.asSequence().filter { it.kind == UsageEventKind.RESUMED }
+            .mapNotNull { it.packageName }.distinct()
+            .mapNotNull { name -> packageLabel(packages, name)?.let { name to it } }.toMap()
+        currentCoroutineContext().ensureActive()
+        store.append(userId, batch.events, labels, UsageCoverage(start, end), stoppedEventsBackfilled = backfillStoppedEvents)
+    }
+    return true
+}
+
+internal data class UsageBatch(val firstEventTime: Long?, val events: List<UsageEvent>)
+
+internal fun readUsageBatch(history: UsageEvents, start: Long, end: Long, ensureActive: () -> Unit = {}): UsageBatch {
     var firstEventTime: Long? = null
     val events = mutableListOf<UsageEvent>()
     val event = UsageEvents.Event()
-    val coroutine = currentCoroutineContext()
     while (history.getNextEvent(event)) {
-        coroutine.ensureActive()
+        ensureActive()
         val time = event.timeStamp
         if (time < start || time >= end) continue
         firstEventTime = minOf(firstEventTime ?: time, time)
         val kind = when (event.eventType) {
             UsageEvents.Event.ACTIVITY_RESUMED -> UsageEventKind.RESUMED
             UsageEvents.Event.ACTIVITY_PAUSED -> UsageEventKind.PAUSED
+            UsageEvents.Event.ACTIVITY_STOPPED -> UsageEventKind.STOPPED
             UsageEvents.Event.SCREEN_INTERACTIVE -> UsageEventKind.SCREEN_ON
             UsageEvents.Event.SCREEN_NON_INTERACTIVE -> UsageEventKind.SCREEN_OFF
             UsageEvents.Event.KEYGUARD_SHOWN -> UsageEventKind.LOCKED
@@ -162,7 +240,7 @@ private suspend fun readSystemEvents(manager: UsageStatsManager, start: Long, en
             UsageEvents.Event.DEVICE_STARTUP -> UsageEventKind.STARTUP
             else -> continue
         }
-        val isActivity = kind == UsageEventKind.RESUMED || kind == UsageEventKind.PAUSED
+        val isActivity = kind == UsageEventKind.RESUMED || kind == UsageEventKind.PAUSED || kind == UsageEventKind.STOPPED
         events.add(UsageEvent(time, kind, event.packageName.takeIf { isActivity }, event.className.takeIf { isActivity }))
     }
     return UsageBatch(firstEventTime, events)
@@ -171,5 +249,7 @@ private suspend fun readSystemEvents(manager: UsageStatsManager, start: Long, en
 private fun packageLabel(packages: PackageManager, name: String): String? = try {
     packages.getApplicationLabel(packages.getApplicationInfo(name, 0)).toString().takeIf { it.isNotBlank() }
 } catch (_: PackageManager.NameNotFoundException) {
+    null
+} catch (_: RuntimeException) {
     null
 }
