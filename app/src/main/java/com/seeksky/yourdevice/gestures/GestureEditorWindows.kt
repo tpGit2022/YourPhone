@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.Insets
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
@@ -320,6 +321,11 @@ internal class GestureEditorWindows(private val context: Context) {
             }
         }.apply { addView(body) }
         wrapper.addView(scroll)
+        val bottomGrip = if (draggable) column().apply {
+            gravity = Gravity.CENTER
+            addView(View(context).apply { background = pill(accent, 2) }, dp(32), dp(4))
+            wrapper.addView(this, MATCH, dp(32))
+        } else null
         val insets = if (draggable) panelInsets() else Insets.NONE
         val width = minOf(dp(380), display.width - maxOf(dp(24), insets.left + insets.right)).coerceAtLeast(1)
         val params = window(width, WRAP).apply {
@@ -330,17 +336,28 @@ internal class GestureEditorWindows(private val context: Context) {
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             }
         }
-        if (draggable) {
+        if (bottomGrip != null) {
             val availableHeight = (display.height - insets.top - insets.bottom).coerceAtLeast(1)
             wrapper.measure(
                 View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(availableHeight, View.MeasureSpec.AT_MOST),
             )
             val height = wrapper.measuredHeight
+            params.height = height
+            val gripWidth = minOf(dp(48), header.measuredWidth, display.width - insets.left - insets.right)
+            val gripHeight = minOf(dp(24), header.measuredHeight, bottomGrip.measuredHeight, availableHeight)
+            // Keep the bottom grip reachable when dragged up, and the header when dragged down.
+            val dragBounds = Rect(
+                insets.left + gripWidth - width + wrapper.paddingRight,
+                insets.top + gripHeight - height + wrapper.paddingBottom,
+                display.width - insets.right - gripWidth - wrapper.paddingLeft,
+                display.height - insets.bottom - gripHeight - wrapper.paddingTop,
+            )
             val position = draggablePanelPosition ?: ScreenPoint((display.width - width) / 2, (display.height - height) / 2)
-            params.x = position.x.coerceIn(insets.left, (display.width - width - insets.right).coerceAtLeast(insets.left))
-            params.y = position.y.coerceIn(insets.top, (display.height - height - insets.bottom).coerceAtLeast(insets.top))
-            moveOnDrag(header, wrapper, params, insets = insets) { draggablePanelPosition = it }
+            params.x = position.x.coerceIn(dragBounds.left, dragBounds.right.coerceAtLeast(dragBounds.left))
+            params.y = position.y.coerceIn(dragBounds.top, dragBounds.bottom.coerceAtLeast(dragBounds.top))
+            moveOnDrag(header, wrapper, params, dragBounds = dragBounds) { draggablePanelPosition = it }
+            moveOnDrag(bottomGrip, wrapper, params, dragBounds = dragBounds) { draggablePanelPosition = it }
         }
         manager.addView(wrapper, params)
         panel = wrapper
@@ -350,7 +367,7 @@ internal class GestureEditorWindows(private val context: Context) {
 
     private fun panelInsets(): Insets = if (Build.VERSION.SDK_INT >= 30) {
         manager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
-            WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+            WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.systemGestures(),
         )
     } else {
         Insets.of(0, dp(28), 0, dp(24))
@@ -489,7 +506,7 @@ internal class GestureEditorWindows(private val context: Context) {
     private fun moveOnDrag(
         handle: View, window: View, params: WindowManager.LayoutParams, markerRadius: Int = 0,
         allowLongPress: Boolean = false,
-        insets: Insets = Insets.NONE,
+        dragBounds: Rect? = null,
         onMove: (ScreenPoint) -> Unit,
     ) {
         val slop = ViewConfiguration.get(context).scaledTouchSlop
@@ -528,12 +545,20 @@ internal class GestureEditorWindows(private val context: Context) {
                         moved = true
                         if (allowLongPress) view.removeCallbacks(longClick)
                         val screen = screen()
-                        val minX = insets.left - markerRadius
-                        val minY = insets.top - markerRadius
-                        val maxX = if (markerRadius > 0) screen.width - markerRadius - 1 else screen.width - window.width - insets.right
-                        val maxY = if (markerRadius > 0) screen.height - markerRadius - 1 else screen.height - window.height - insets.bottom
-                        params.x = (initialX + offsetX + dx.roundToInt()).coerceIn(minX, maxX.coerceAtLeast(minX)) - offsetX
-                        params.y = (initialY + offsetY + dy.roundToInt()).coerceIn(minY, maxY.coerceAtLeast(minY)) - offsetY
+                        val minX = dragBounds?.left ?: -markerRadius
+                        val minY = dragBounds?.top ?: -markerRadius
+                        val maxX = dragBounds?.right ?: if (markerRadius > 0) screen.width - markerRadius - 1 else screen.width - window.width
+                        val maxY = dragBounds?.bottom ?: if (markerRadius > 0) screen.height - markerRadius - 1 else screen.height - window.height
+                        val targetX = initialX + offsetX + dx.roundToInt()
+                        val targetY = initialY + offsetY + dy.roundToInt()
+                        val clampedX = targetX.coerceIn(minX, maxX.coerceAtLeast(minX))
+                        val clampedY = targetY.coerceIn(minY, maxY.coerceAtLeast(minY))
+                        if (dragBounds != null) {
+                            x += targetX - clampedX
+                            y += targetY - clampedY
+                        }
+                        params.x = clampedX - offsetX
+                        params.y = clampedY - offsetY
                         manager.updateViewLayout(window, params)
                         onMove(ScreenPoint(params.x + offsetX + markerRadius, params.y + offsetY + markerRadius))
                     }
